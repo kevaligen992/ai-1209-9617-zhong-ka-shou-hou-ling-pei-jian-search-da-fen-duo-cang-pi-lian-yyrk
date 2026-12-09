@@ -1,0 +1,20 @@
+{
+  "service_name": "truckpart_rank_norm",
+  "default_micro_batch_size": 16,
+  "feature_names": [
+    "oem_fit_score",
+    "lead_time_hours",
+    "tonnage_match",
+    "inventory_depth",
+    "unit_price_log"
+  ],
+  "variance_floor": 1e-6,
+  "logit_clamp": 40.0,
+  "skew_ratio_cap": 3.5,
+  "skew_damping_alpha": 0.45,
+  "grad_clip_l2": 2.5,
+  "base_learning_rate": 0.05,
+  "lr_decay_rate": 0.02,
+  "parity_tolerance": 1e-11,
+  "default_cutoff_ts": 1760000000
+}

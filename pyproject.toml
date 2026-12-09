@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "truckpart-rank-norm"
+version = "0.1.0"
+description = "Multi-depot heavy-duty truck spare part search ranking feature normalization and micro-batch weight alignment engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -43,6 +43,7 @@ class NormRuleEntry:
     weights: WeightStateSnapshot
     created_at: float
     note: str
+    protection_basis: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,9 @@ class LedgerCommitResult:
     replayed: bool
     committed_shard_ids: tuple[str, ...]
     retracted_shard_id: str | None = None
+    batch_digest: str | None = None
+    skipped: bool = False
+    skip_reason: str | None = None
 
 
 @dataclass(frozen=True)

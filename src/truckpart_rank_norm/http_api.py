@@ -15,6 +15,7 @@ from truckpart_rank_norm.catalog_wal_ckpt import (
 )
 from truckpart_rank_norm.coordinator import RankNormCoordinator
 from truckpart_rank_norm.depot_sku_ingest import FutureWindowLeakError, IngestValidationError
+from truckpart_rank_norm.rank_leaderboard import RankingParityError
 from truckpart_rank_norm.stock_skew_fence import StaleVersionError
 
 REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
@@ -24,6 +25,7 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/probe/parity", "description": "Run multi-mode parity probe"},
     {"method": "POST", "path": "/api/v1/batches/score", "description": "Score and normalize depot batch"},
     {"method": "POST", "path": "/api/v1/ledger/commit", "description": "Commit batch stats and weights with lock"},
+    {"method": "POST", "path": "/api/v1/ledger/commit-segments", "description": "Idempotently commit a segmented batch backfill"},
     {"method": "POST", "path": "/api/v1/ledger/rollback", "description": "Roll back active norm rule version"},
 )
 
@@ -77,6 +79,7 @@ class RankNormHttpRouter:
         if verb == "POST" and path in {
             "/api/v1/batches/score",
             "/api/v1/ledger/commit",
+            "/api/v1/ledger/commit-segments",
             "/api/v1/ledger/rollback",
         }:
             try:
@@ -117,6 +120,34 @@ class RankNormHttpRouter:
                     "committed_shard_ids": list(res.committed_shard_ids),
                 }
 
+            if path == "/api/v1/ledger/commit-segments":
+                segments = payload.get("segments", [])
+                if not isinstance(segments, list) or not all(isinstance(s, list) for s in segments):
+                    return 400, {"error": "invalid_segments", "detail": "segments must be a list of lists"}
+                expected_rev = int(payload["expected_lock_rev"])
+                idem_key = str(payload["idempotency_key"])
+                note = str(payload.get("note", "segmented_backfill"))
+                expected_segments = payload.get("expected_segments")
+                expected_int = int(expected_segments) if expected_segments is not None else None
+                batch_id = payload.get("batch_id")
+                res = self.coordinator.commit_segments(
+                    segments,
+                    expected_lock_rev=expected_rev,
+                    idempotency_key=idem_key,
+                    note=note,
+                    expected_segments=expected_int,
+                    batch_id=str(batch_id) if batch_id is not None else None,
+                )
+                return 200, {
+                    "norm_version": res.rule.norm_version,
+                    "new_lock_rev": res.new_lock_rev,
+                    "replayed": res.replayed,
+                    "committed_shard_ids": list(res.committed_shard_ids),
+                    "batch_digest": res.batch_digest,
+                    "skipped": res.skipped,
+                    "skip_reason": res.skip_reason,
+                }
+
             if path == "/api/v1/ledger/rollback":
                 target_version = int(payload["target_version"])
                 expected_rev = int(payload["expected_lock_rev"])
@@ -137,6 +168,8 @@ class RankNormHttpRouter:
             return 409, {"error": type(exc).__name__, "detail": str(exc)}
         except (FutureWindowLeakError, StaleVersionError, IngestValidationError, LedgerError) as exc:
             return 422, {"error": type(exc).__name__, "detail": str(exc)}
+        except RankingParityError as exc:
+            return 500, {"error": "ranking_parity_violation", "detail": str(exc)}
         except (KeyError, TypeError, ValueError) as exc:
             return 400, {"error": "bad_request", "detail": str(exc)}
         return 404, {"error": "not_found", "path": path}

@@ -10,9 +10,11 @@ import time
 from pathlib import Path
 from typing import Sequence
 
+from truckpart_rank_norm.rank_leaderboard.contracts import LeaderboardEntry
 from truckpart_rank_norm.rank_weight_accum.contracts import WeightStateSnapshot
 from truckpart_rank_norm.spare_norm_reducer.contracts import DepotStatShard, NormStatsSnapshot
 from truckpart_rank_norm.spare_norm_reducer.service import SpareNormReducerService
+from truckpart_rank_norm.stock_skew_fence.contracts import DepotProtectionBasis
 from truckpart_rank_norm.stock_skew_fence.service import StockSkewFenceService
 
 from .contracts import (
@@ -27,6 +29,14 @@ from .contracts import (
 
 def _to_json(obj: object) -> str:
     return json.dumps(dataclasses.asdict(obj), sort_keys=True, separators=(",", ":"))
+
+
+def _basis_to_json(basis: Sequence[DepotProtectionBasis | dict[str, object]]) -> str:
+    payload = [
+        dataclasses.asdict(item) if dataclasses.is_dataclass(item) else dict(item)
+        for item in basis
+    ]
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
 def _snapshot_from_json(raw: str) -> NormStatsSnapshot:
@@ -100,7 +110,8 @@ class CatalogWalCkptService:
                 norm_version INTEGER PRIMARY KEY, lock_rev INTEGER NOT NULL,
                 active INTEGER NOT NULL, is_rolled_back INTEGER NOT NULL DEFAULT 0,
                 stats_json TEXT NOT NULL, weights_json TEXT NOT NULL,
-                created_at REAL NOT NULL, note TEXT NOT NULL
+                created_at REAL NOT NULL, note TEXT NOT NULL,
+                protection_basis_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE TABLE IF NOT EXISTS depot_shards (
                 shard_id TEXT PRIMARY KEY, depot_id TEXT NOT NULL,
@@ -111,8 +122,51 @@ class CatalogWalCkptService:
                 idem_key TEXT PRIMARY KEY, operation TEXT NOT NULL,
                 payload_hash TEXT NOT NULL, response_json TEXT NOT NULL, created_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS exposure_ledger (
+                batch_digest TEXT PRIMARY KEY, norm_version INTEGER NOT NULL,
+                lock_rev INTEGER NOT NULL, entry_count INTEGER NOT NULL,
+                leaderboard_json TEXT NOT NULL, created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS batch_manifests (
+                batch_digest TEXT PRIMARY KEY, norm_version INTEGER NOT NULL,
+                expected_segments INTEGER NOT NULL, received_segments INTEGER NOT NULL DEFAULT 0,
+                recorded INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS batch_segment_payloads (
+                batch_digest TEXT NOT NULL, segment_digest TEXT NOT NULL,
+                payload_json TEXT NOT NULL, received_at REAL NOT NULL,
+                PRIMARY KEY (batch_digest, segment_digest)
+            );
             """
         )
+        self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        """Add the protection-basis column to pre-existing ledgers without data loss."""
+        cols = {
+            str(r["name"]) for r in self._conn.execute("PRAGMA table_info(norm_rules)").fetchall()
+        }
+        if "protection_basis_json" not in cols:
+            self._conn.execute(
+                "ALTER TABLE norm_rules ADD COLUMN protection_basis_json TEXT NOT NULL DEFAULT '[]'"
+            )
+
+    def _check_active_version(self, norm_version: int) -> None:
+        """Reject state mutations whose norm_version is not the current active version.
+
+        Rolled-back or superseded versions (late data from older releases) cannot
+        register segments, exposures, or commits against the live rule.
+        """
+        meta = self._conn.execute(
+            "SELECT active_norm_version FROM ledger_meta WHERE id = 1"
+        ).fetchone()
+        if meta is None:
+            raise LedgerError("ledger has not been bootstrapped")
+        active = int(meta["active_norm_version"])
+        if int(norm_version) != active:
+            raise LedgerError(
+                f"stale norm_version={norm_version} rejected; active_version={active}"
+            )
 
     def journal_mode(self) -> str:
         row = self._conn.execute("PRAGMA journal_mode").fetchone()
@@ -136,7 +190,7 @@ class CatalogWalCkptService:
             s_v1 = dataclasses.replace(initial_stats, norm_version=1)
             w_v1 = dataclasses.replace(initial_weights, norm_version=1)
             self._conn.execute(
-                "INSERT INTO norm_rules (norm_version, lock_rev, active, is_rolled_back, stats_json, weights_json, created_at, note) VALUES (1, 1, 1, 0, ?, ?, ?, ?)",
+                "INSERT INTO norm_rules (norm_version, lock_rev, active, is_rolled_back, stats_json, weights_json, created_at, note, protection_basis_json) VALUES (1, 1, 1, 0, ?, ?, ?, ?, '[]')",
                 (_to_json(s_v1), _to_json(w_v1), now, note),
             )
             self._conn.execute("INSERT INTO ledger_meta (id, current_lock_rev, active_norm_version, latest_version_seq) VALUES (1, 1, 1, 1)")
@@ -171,6 +225,174 @@ class CatalogWalCkptService:
         rows = self._conn.execute(f"{sql} ORDER BY shard_id ASC").fetchall() if status is None else self._conn.execute(f"{sql} WHERE status = ? ORDER BY shard_id ASC", (status,)).fetchall()
         return tuple((str(r["shard_id"]), str(r["depot_id"]), int(r["norm_version"]), str(r["status"])) for r in rows)
 
+    def record_exposure_batch(
+        self,
+        batch_digest: str,
+        norm_version: int,
+        lock_rev: int,
+        entries: Sequence[LeaderboardEntry],
+        fence: StockSkewFenceService | None = None,
+    ) -> bool:
+        """Append a leaderboard to the exposure ledger; returns False if already recorded.
+
+        The same exposure set re-run as a whole batch or in segments produces the
+        same ``batch_digest`` and is therefore recorded exactly once.
+        """
+        if fence is not None:
+            fence.validate_version(norm_version)
+        payload = json.dumps([dataclasses.asdict(e) for e in entries], sort_keys=True, separators=(",", ":"))
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self._conn.execute(
+                "SELECT batch_digest FROM exposure_ledger WHERE batch_digest = ?", (batch_digest,)
+            ).fetchone()
+            if existing is not None:
+                self._conn.execute("COMMIT")
+                return False
+            self._conn.execute(
+                "INSERT INTO exposure_ledger (batch_digest, norm_version, lock_rev, entry_count, leaderboard_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (batch_digest, int(norm_version), int(lock_rev), len(entries), payload, time.time()),
+            )
+            self._conn.execute("COMMIT")
+            return True
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def get_exposure_batch(self, batch_digest: str) -> dict[str, object] | None:
+        row = self._conn.execute(
+            "SELECT * FROM exposure_ledger WHERE batch_digest = ?", (batch_digest,)
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "batch_digest": str(row["batch_digest"]),
+            "norm_version": int(row["norm_version"]),
+            "lock_rev": int(row["lock_rev"]),
+            "entry_count": int(row["entry_count"]),
+            "entries": json.loads(str(row["leaderboard_json"])),
+        }
+
+    def list_exposure_batches(self) -> tuple[dict[str, object], ...]:
+        rows = self._conn.execute(
+            "SELECT batch_digest, norm_version, lock_rev, entry_count FROM exposure_ledger ORDER BY created_at ASC"
+        ).fetchall()
+        return tuple(
+            {
+                "batch_digest": str(r["batch_digest"]),
+                "norm_version": int(r["norm_version"]),
+                "lock_rev": int(r["lock_rev"]),
+                "entry_count": int(r["entry_count"]),
+            }
+            for r in rows
+        )
+
+    def register_batch_segment(
+        self,
+        batch_digest: str,
+        segment_digest: str,
+        norm_version: int,
+        expected_segments: int,
+        payload_json: str | None = None,
+    ) -> tuple[bool, dict[str, object]]:
+        """Record a segmented backfill contribution, ignoring duplicate segment replays.
+
+        Returns ``(is_new_segment, manifest)``.  The persisted segment payload lets
+        the manifest reconstruct the complete exposure set even when the segments
+        arrive in separate calls.
+        """
+        if expected_segments < 1:
+            raise LedgerError("expected_segments must be >= 1")
+        self._check_active_version(int(norm_version))
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            manifest = self._conn.execute(
+                "SELECT * FROM batch_manifests WHERE batch_digest = ?", (batch_digest,)
+            ).fetchone()
+            if manifest is None:
+                self._conn.execute(
+                    "INSERT INTO batch_manifests (batch_digest, norm_version, expected_segments, received_segments, recorded, created_at) VALUES (?, ?, ?, 0, 0, ?)",
+                    (batch_digest, int(norm_version), int(expected_segments), time.time()),
+                )
+                received = 0
+            else:
+                if int(manifest["expected_segments"]) != int(expected_segments):
+                    raise LedgerError(
+                        f"segment declaration mismatch for {batch_digest}: "
+                        f"{expected_segments} != {int(manifest['expected_segments'])}"
+                    )
+                received = int(manifest["received_segments"])
+
+            seen = self._conn.execute(
+                "SELECT 1 FROM batch_segment_payloads WHERE batch_digest = ? AND segment_digest = ?",
+                (batch_digest, segment_digest),
+            ).fetchone()
+            if seen is None:
+                self._conn.execute(
+                    "INSERT INTO batch_segment_payloads (batch_digest, segment_digest, payload_json, received_at) VALUES (?, ?, ?, ?)",
+                    (batch_digest, segment_digest, payload_json or "[]", time.time()),
+                )
+                received += 1
+                self._conn.execute(
+                    "UPDATE batch_manifests SET received_segments = ? WHERE batch_digest = ?",
+                    (received, batch_digest),
+                )
+                is_new = True
+            else:
+                is_new = False
+
+            refreshed = self._conn.execute(
+                "SELECT * FROM batch_manifests WHERE batch_digest = ?", (batch_digest,)
+            ).fetchone()
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+        total = int(refreshed["expected_segments"])
+        got = int(refreshed["received_segments"])
+        return is_new, {
+            "batch_digest": batch_digest,
+            "expected_segments": total,
+            "received_segments": got,
+            "recorded": bool(int(refreshed["recorded"])),
+            "complete": got >= total,
+        }
+
+    def assemble_batch_segments(self, batch_digest: str) -> list[dict[str, object]] | None:
+        """Concatenate persisted segments in canonical order for whole-batch scoring."""
+        rows = self._conn.execute(
+            "SELECT segment_digest, payload_json FROM batch_segment_payloads WHERE batch_digest = ? ORDER BY segment_digest ASC",
+            (batch_digest,),
+        ).fetchall()
+        if not rows:
+            return None
+        merged: list[dict[str, object]] = []
+        for row in rows:
+            payload = json.loads(str(row["payload_json"]))
+            if isinstance(payload, list):
+                merged.extend(item for item in payload if isinstance(item, dict))
+        return merged
+
+    def mark_batch_recorded(self, batch_digest: str) -> None:
+        self._conn.execute(
+            "UPDATE batch_manifests SET recorded = 1 WHERE batch_digest = ?", (batch_digest,)
+        )
+
+    def check_commit_replay(self, batch_digest: str) -> dict[str, object] | None:
+        """Return the persisted commit response for a batch digest, ignoring caller keys.
+
+        Used to make segmented backfill replays no-ops without colliding with the
+        caller-supplied idempotency key used for the original commit.
+        """
+        row = self._conn.execute(
+            "SELECT response_json FROM idempotency_keys WHERE operation = 'commit_batch' AND instr(response_json, ?) > 0",
+            (f'"batch_digest": "{batch_digest}"',),
+        ).fetchone()
+        if row is None:
+            return None
+        return json.loads(str(row["response_json"]))
+
     def lookup_commit_idempotency(
         self, idempotency_key: str, payload_hash: str
     ) -> LedgerCommitResult | None:
@@ -185,6 +407,7 @@ class CatalogWalCkptService:
             new_lock_rev=int(data["new_lock_rev"]),
             replayed=True,
             committed_shard_ids=tuple(data["committed_shard_ids"]),
+            batch_digest=data.get("batch_digest"),
         )
 
     def commit_batch_update(
@@ -197,10 +420,13 @@ class CatalogWalCkptService:
         note: str = "batch_commit",
         fence: StockSkewFenceService | None = None,
         payload_hash_override: str | None = None,
+        protection_basis: Sequence[DepotProtectionBasis | dict[str, object]] = (),
+        batch_digest: str | None = None,
     ) -> LedgerCommitResult:
         """Atomically persist a new rule version and depot shards under optimistic lock."""
         if not idempotency_key.strip():
             raise LedgerError("idempotency_key must be non-empty")
+        basis_json = _basis_to_json(protection_basis)
         if payload_hash_override is not None:
             payload_hash = payload_hash_override
         else:
@@ -210,6 +436,8 @@ class CatalogWalCkptService:
                 "weights": dataclasses.asdict(weight_snapshot),
                 "shards": [dataclasses.asdict(s) for s in sorted(shards, key=lambda x: x.shard_id)],
                 "note": note,
+                "protection_basis": json.loads(basis_json),
+                "batch_digest": batch_digest,
             }
             payload_hash = hashlib.sha256(json.dumps(payload_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -220,7 +448,13 @@ class CatalogWalCkptService:
                 data = json.loads(cached)
                 row = self._conn.execute("SELECT * FROM norm_rules WHERE norm_version = ?", (int(data["norm_version"]),)).fetchone()
                 self._conn.execute("COMMIT")
-                return LedgerCommitResult(self._row_to_rule(row), int(data["new_lock_rev"]), True, tuple(data["committed_shard_ids"]))
+                return LedgerCommitResult(
+                    self._row_to_rule(row),
+                    int(data["new_lock_rev"]),
+                    True,
+                    tuple(data["committed_shard_ids"]),
+                    batch_digest=data.get("batch_digest"),
+                )
 
             meta = self._conn.execute("SELECT * FROM ledger_meta WHERE id = 1").fetchone()
             if meta is None:
@@ -236,8 +470,8 @@ class CatalogWalCkptService:
             w_new = dataclasses.replace(weight_snapshot, norm_version=new_version)
             self._conn.execute("UPDATE norm_rules SET active = 0 WHERE active = 1")
             self._conn.execute(
-                "INSERT INTO norm_rules (norm_version, lock_rev, active, is_rolled_back, stats_json, weights_json, created_at, note) VALUES (?, ?, 1, 0, ?, ?, ?, ?)",
-                (new_version, new_lock_rev, _to_json(s_new), _to_json(w_new), now, note),
+                "INSERT INTO norm_rules (norm_version, lock_rev, active, is_rolled_back, stats_json, weights_json, created_at, note, protection_basis_json) VALUES (?, ?, 1, 0, ?, ?, ?, ?, ?)",
+                (new_version, new_lock_rev, _to_json(s_new), _to_json(w_new), now, note, basis_json),
             )
             committed_ids: list[str] = []
             for shard in sorted(shards, key=lambda s: s.shard_id):
@@ -251,7 +485,15 @@ class CatalogWalCkptService:
                 "UPDATE ledger_meta SET current_lock_rev = ?, active_norm_version = ?, latest_version_seq = ? WHERE id = 1",
                 (new_lock_rev, new_version, new_version),
             )
-            resp_json = json.dumps({"norm_version": new_version, "new_lock_rev": new_lock_rev, "committed_shard_ids": committed_ids}, sort_keys=True)
+            resp_json = json.dumps(
+                {
+                    "norm_version": new_version,
+                    "new_lock_rev": new_lock_rev,
+                    "committed_shard_ids": committed_ids,
+                    "batch_digest": batch_digest,
+                },
+                sort_keys=True,
+            )
             self._store_idempotency(idempotency_key, "commit_batch", payload_hash, resp_json, now)
             row = self._conn.execute("SELECT * FROM norm_rules WHERE norm_version = ?", (new_version,)).fetchone()
             self._conn.execute("COMMIT")
@@ -262,7 +504,9 @@ class CatalogWalCkptService:
         if fence is not None:
             retired = [r.norm_version for r in self.list_rule_versions() if r.norm_version != new_version]
             fence.synchronize_version(new_version, retired)
-        return LedgerCommitResult(self._row_to_rule(row), new_lock_rev, False, tuple(committed_ids))
+        return LedgerCommitResult(
+            self._row_to_rule(row), new_lock_rev, False, tuple(committed_ids), batch_digest=batch_digest
+        )
 
     def retract_depot_shard(
         self,
@@ -302,8 +546,8 @@ class CatalogWalCkptService:
             w_new = dataclasses.replace(active_rule.weights, norm_version=new_version)
             self._conn.execute("UPDATE norm_rules SET active = 0 WHERE active = 1")
             self._conn.execute(
-                "INSERT INTO norm_rules (norm_version, lock_rev, active, is_rolled_back, stats_json, weights_json, created_at, note) VALUES (?, ?, 1, 0, ?, ?, ?, ?)",
-                (new_version, new_lock_rev, _to_json(s_new), _to_json(w_new), now, f"retract:{shard_id}"),
+                "INSERT INTO norm_rules (norm_version, lock_rev, active, is_rolled_back, stats_json, weights_json, created_at, note, protection_basis_json) VALUES (?, ?, 1, 0, ?, ?, ?, ?, ?)",
+                (new_version, new_lock_rev, _to_json(s_new), _to_json(w_new), now, f"retract:{shard_id}", _basis_to_json(active_rule.protection_basis)),
             )
             self._conn.execute("UPDATE depot_shards SET status = 'RETRACTED', updated_at = ? WHERE shard_id = ?", (now, shard_id))
             self._conn.execute(
@@ -379,6 +623,13 @@ class CatalogWalCkptService:
 
     @staticmethod
     def _row_to_rule(row: sqlite3.Row) -> NormRuleEntry:
+        keys = row.keys()
+        raw_basis = str(row["protection_basis_json"]) if "protection_basis_json" in keys else "[]"
+        try:
+            loaded = json.loads(raw_basis)
+        except (TypeError, ValueError):
+            loaded = []
+        basis = tuple(item if isinstance(item, dict) else {} for item in loaded) if isinstance(loaded, list) else ()
         return NormRuleEntry(
             norm_version=int(row["norm_version"]),
             lock_rev=int(row["lock_rev"]),
@@ -388,4 +639,5 @@ class CatalogWalCkptService:
             weights=_weights_from_json(str(row["weights_json"])),
             created_at=float(row["created_at"]),
             note=str(row["note"]),
+            protection_basis=basis,
         )

@@ -3,18 +3,33 @@
 from __future__ import annotations
 
 import math
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from truckpart_rank_norm.depot_sku_ingest.contracts import DepotSearchImpression
 from truckpart_rank_norm.rank_weight_accum.contracts import GradientShardDelta
 from truckpart_rank_norm.spare_norm_reducer.contracts import DepotStatShard
 
 from .contracts import (
+    DepotProtectionBasis,
     DepotSkewAssessment,
     SkewFenceConfig,
     SkewGateDecision,
     StaleVersionError,
 )
+
+
+def _protection_level(sufficiency: float) -> str:
+    """Map a 0..1 sample sufficiency ratio onto an auditable protection tier."""
+    if sufficiency >= 0.75:
+        return "strict"
+    if sufficiency >= 0.50:
+        return "standard"
+    if sufficiency >= 0.25:
+        return "guarded"
+    if sufficiency > 0.0:
+        return "light"
+    return "none"
+
 
 
 class StockSkewFenceService:
@@ -108,7 +123,13 @@ class StockSkewFenceService:
         impressions: Sequence[DepotSearchImpression],
         enforce_version_fence: bool = True,
     ) -> SkewGateDecision:
-        """Assess per-depot CTR and traffic skew and compute bounded damping factors."""
+        """Assess per-depot CTR and traffic skew and compute bounded damping factors.
+
+        Protection strength is scaled by each depot's sample sufficiency: a
+        sparse new depot is only lightly damped (preserving the long tail), while
+        a mature depot receives the full configured damping strength.  The basis
+        for every factor is returned so callers can persist it in the ledger.
+        """
         active_by_depot: dict[str, int] = {}
         clicks_by_depot: dict[str, int] = {}
         total_active = 0
@@ -133,20 +154,25 @@ class StockSkewFenceService:
                 damping_by_depot={},
                 outlier_depots=(),
                 fenced_versions=self.fenced_versions,
+                protection_basis=(),
             )
 
         global_ctr = total_clicks / total_active
         num_depots = len(active_by_depot)
         even_share = 1.0 / max(1, num_depots)
+        reference = float(self.config.sufficiency_reference_samples)
         assessments: list[DepotSkewAssessment] = []
         damping_by_depot: dict[str, float] = {}
         outlier_depots: list[str] = []
+        basis: list[DepotProtectionBasis] = []
 
         for depot_id in sorted(active_by_depot):
             d_active = active_by_depot[depot_id]
             d_clicks = clicks_by_depot[depot_id]
             d_ctr = d_clicks / d_active
             share = d_active / total_active
+            sufficiency = min(1.0, d_active / reference)
+            level = _protection_level(sufficiency)
 
             if num_depots < 2 or d_active < self.config.min_depot_samples:
                 skew_ratio = 1.0
@@ -155,14 +181,41 @@ class StockSkewFenceService:
                 share_ratio = share / even_share
                 skew_ratio = max(ctr_ratio, share_ratio)
 
-            is_outlier = num_depots >= 2 and skew_ratio > self.config.skew_ratio_cap
+            # Effective thresholds interpolate from lenient (sufficiency 0) to the
+            # configured strictness (sufficiency 1).  Sparse depots are harder to
+            # flag and, when flagged, are damped more gently.
+            effective_cap = self.config.skew_ratio_cap + (1.0 - sufficiency) * (
+                self.config.skew_ratio_cap - 1.0
+            ) * 4.0
+            effective_alpha = self.config.skew_damping_alpha * sufficiency
+
+            is_outlier = num_depots >= 2 and skew_ratio > effective_cap
             if is_outlier:
-                excess = skew_ratio - self.config.skew_ratio_cap
-                raw_damp = 1.0 / (1.0 + self.config.skew_damping_alpha * math.log1p(excess))
+                excess = skew_ratio - effective_cap
+                raw_damp = 1.0 / (1.0 + effective_alpha * math.log1p(excess))
                 damping = max(self.config.min_damping, min(1.0, raw_damp))
+                # Restore some leniency for sparse depots: never damp below the
+                # interpolation between unit damping and full strength.
+                damping = 1.0 - (1.0 - damping) * sufficiency
+                damping = max(self.config.min_damping, min(1.0, damping))
                 outlier_depots.append(depot_id)
             else:
                 damping = 1.0
+
+            if num_depots < 2:
+                reason = "single depot: skew comparison not applicable"
+            elif level == "none":
+                reason = "no active samples"
+            elif is_outlier:
+                reason = (
+                    f"skew_ratio={skew_ratio:.4f} exceeds sufficiency-adjusted cap "
+                    f"{effective_cap:.4f} (samples={d_active}/{self.config.sufficiency_reference_samples})"
+                )
+            else:
+                reason = (
+                    f"within sufficiency-adjusted cap {effective_cap:.4f} "
+                    f"(skew_ratio={skew_ratio:.4f}, samples={d_active}/{self.config.sufficiency_reference_samples})"
+                )
 
             damping_by_depot[depot_id] = damping
             assessments.append(
@@ -175,6 +228,28 @@ class StockSkewFenceService:
                     skew_ratio=skew_ratio,
                     damping_factor=damping,
                     is_outlier=is_outlier,
+                    sample_sufficiency=sufficiency,
+                    protection_level=level,
+                    effective_cap=effective_cap,
+                    effective_alpha=effective_alpha,
+                    rationale=reason,
+                )
+            )
+            basis.append(
+                DepotProtectionBasis(
+                    depot_id=depot_id,
+                    active_count=d_active,
+                    click_count=d_clicks,
+                    depot_ctr=d_ctr,
+                    impression_share=share,
+                    skew_ratio=skew_ratio,
+                    sample_sufficiency=sufficiency,
+                    protection_level=level,
+                    effective_cap=effective_cap,
+                    effective_alpha=effective_alpha,
+                    damping_factor=damping,
+                    is_outlier=is_outlier,
+                    rationale=reason,
                 )
             )
 
@@ -186,4 +261,5 @@ class StockSkewFenceService:
             damping_by_depot=damping_by_depot,
             outlier_depots=tuple(outlier_depots),
             fenced_versions=self.fenced_versions,
+            protection_basis=tuple(basis),
         )

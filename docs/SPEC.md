@@ -31,21 +31,37 @@
 - `variances: tuple[float, ...]`：各维特征全局方差（受 `variance_floor` 保护）。
 - `weights: tuple[float, ...]`：精排线性权重向量。
 - `step_index: int`：累计微批更新步数。
+- `protection_basis: tuple[dict, ...]`：本次提交固化进台账的各仓防护依据（样本充足度、偏斜比、生效上限、阻尼系数、判定理由），供审计与复现。
+
+### 1.4 仓防护依据 (`DepotProtectionBasis`)
+- `depot_id: str`：区域中心仓编码。
+- `active_count: int` / `click_count: int`：参与评估的有效曝光数 / 点击数。
+- `sample_sufficiency: float`：样本充足度 `min(1, active_count / sufficiency_reference_samples)`。
+- `protection_level: str`：防护档位 `none|light|guarded|standard|strict`。
+- `effective_cap` / `effective_alpha`：随充足度插值的偏斜比上限与阻尼强度。
+- `damping_factor` / `is_outlier`：最终阻尼系数与是否判为异常仓。
+- `rationale: str`：可读判定理由（含样本数与阈值），写入台账。
+
+### 1.5 榜单条目 (`LeaderboardEntry`)
+- `rank: int`：1 起的名次，全批**唯一且稳定**。
+- `click_prob` / `base_score` / `depot_damping` / `share_penalty` / `rank_score`：打分与防护分量。
+- 名次由 `batch_digest` 绑定：同一批曝光无论整批或分段重跑，`leaderboard_digest` 与名次完全一致。
 
 ## 2. CLI 命令规范
 
 - `python3 -m truckpart_rank_norm.cli demo`：运行多仓摄取、掩码、分片归约、权重更新、SQLite WAL 提交及回滚演示，输出 JSON 报告。
 - `python3 -m truckpart_rank_norm.cli bench --items N`：构造 `N` 条多仓曝光数据，执行等价性检验与 `tracemalloc` 内存线性度探针，输出 JSON 指标。
-- `python3 -m truckpart_rank_norm.cli fault-replay`：复现未来时间窗越界、大基数偏置、补位污染、并发乐观锁冲突、幂等重复提交、分片撤回及规则回滚拦截等故障场景。
+- `python3 -m truckpart_rank_norm.cli fault-replay`：复现未来时间窗越界、大基数偏置、补位污染、异常仓灌榜、分段补传重放、并发乐观锁冲突、幂等重复提交、分片撤回、规则回滚及旧版晚到数据拦截等故障场景。
 - `python3 -m truckpart_rank_norm.cli serve --host 0.0.0.0 --port 8000`：启动标准库 `ThreadingHTTPServer`。
 
 ## 3. HTTP API 端点规范
 
 - `GET /healthz`：健康检查，返回 `200` 与 `{"status": "ok", ...}`。
 - `GET /routes`：列出所有已注册路由及 HTTP 方法。
-- `POST /api/v1/batches/score`：提交多仓检索曝光微批，执行掩码、归约、偏斜阻尼与排序打分。
-- `POST /api/v1/ledger/commit`：提交规范化统计与权重更新，校验 `expected_lock_rev` 与 `idempotency_key`。
+- `POST /api/v1/batches/score`：提交多仓检索曝光微批，执行掩码、归约、按样本充足度分档的偏斜阻尼、榜单归一，返回 `leaderboard`、`protection_basis`、`exposure_recorded`。若整批与分段名次对不上，返回 `500 {"error": "ranking_parity_violation"}` 且不出分。
+- `POST /api/v1/ledger/commit`：提交规范化统计与权重更新，校验 `expected_lock_rev` 与 `idempotency_key`；防护依据随版本写入台账。
+- `POST /api/v1/ledger/commit-segments`：同一批曝光分段补传，合并后一次性入账；可多次调用逐段上传（共享 `batch_id`），集齐后才提交；重复分段返回 `replayed=true, skipped=true`，入账不新增。
 - `POST /api/v1/ledger/rollback`：回滚至历史 `target_version`，隔离陈旧分片与累积缓存。
-- `GET /api/v1/ledger/state`：查询当前活跃规则版本、`lock_rev` 与已登记分片。
+- `GET /api/v1/ledger/state`：查询当前活跃规则版本、`lock_rev`、已登记分片、防护依据与曝光台账。
 - `GET /api/v1/probe/parity`：执行即席多模式一致性校验证明并返回误差摘要。
 - 未知路径统一返回 `404` JSON 错误体 `{"error": "not_found", "path": ...}`。
